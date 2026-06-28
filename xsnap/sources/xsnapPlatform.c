@@ -1,6 +1,7 @@
 #include "xsAll.h"
 #include "xsScript.h"
 #include "xsSnapshot.h"
+#include <execinfo.h>	/* debug: native C backtrace at XS stack overflow (ymax0 v320 investigation) */
 
 #ifndef mxReserveChunkSize
 	#define mxReserveChunkSize 1024 * 1024 * 1024
@@ -105,7 +106,41 @@ static txScript* fxLoadScript(txMachine* the, txString path, txUnsigned flags);
 void fxAbort(txMachine* the, int status)
 {
 	switch (status) {
-	case XS_STACK_OVERFLOW_EXIT:
+	case XS_STACK_OVERFLOW_EXIT: {
+		/*
+		 * Debug instrumentation for the ymax0 v320 value-stack-exhaustion
+		 * investigation (garden issue #9). Walk the XS frame chain innermost
+		 * first, printing each frame's value-stack slot span and source line,
+		 * report the value-stack fill level, and emit a native C backtrace.
+		 * The block is allocation-free, so it is safe to run at exhaustion.
+		 * Output goes directly to inherited stderr via fprintf: the worker's
+		 * fxReport/console path is compiled out by mxNoConsole, so the usual
+		 * report channel is unavailable here.
+		 */
+		txSlot* aFrame = the->frame;
+		txInteger aDepth = 0;
+		txInteger aTotalSlots = (txInteger)(the->stackTop - the->stackBottom);
+		txInteger aUsedSlots  = (txInteger)(the->stackTop - the->stack);
+		fprintf(stderr, "=== XS STACK OVERFLOW TRACE (innermost first) ===\n");
+		fprintf(stderr, "value stack: %ld of %ld slots used (%ld free)\n",
+			(long)aUsedSlots, (long)aTotalSlots, (long)(aTotalSlots - aUsedSlots));
+		fprintf(stderr, "depth\tslots_in_frame\tfunction:line\n");
+		while (aFrame) {
+			if (aDepth < 600) {
+				txSlot* anEnv = mxFrameToEnvironment(aFrame);
+				char* aName = (anEnv->ID != XS_NO_ID) ? fxGetKeyName(the, anEnv->ID) : (char*)0;
+				txInteger aSpan = aFrame->next ? (txInteger)(aFrame->next - aFrame)
+				                               : (txInteger)(the->stackTop - aFrame);
+				fprintf(stderr, "#%ld\t%ld\t%s:%ld\n", (long)aDepth, (long)aSpan,
+					aName ? aName : "(anonymous)", (long)anEnv->value.environment.line);
+			}
+			aDepth++; aFrame = aFrame->next;
+		}
+		fprintf(stderr, "=== XS STACK OVERFLOW: total %ld frames ===\n", (long)aDepth);
+		fflush(stderr);
+		{ static void* bt[1024]; int n = backtrace(bt, 1024);
+		  fprintf(stderr, "=== NATIVE C BACKTRACE (%d frames) ===\n", n);
+		  fflush(stderr); backtrace_symbols_fd(bt, n, 2); }
 		fxReport(the, "stack overflow\n");
 #ifdef mxDebug
 		fxDebugger(the, (char *)__FILE__, __LINE__);
@@ -113,6 +148,7 @@ void fxAbort(txMachine* the, int status)
 		the->abortStatus = status;
 		fxExitToHost(the);
 		break;
+	}
 	case XS_NOT_ENOUGH_MEMORY_EXIT:
 		fxReport(the, "memory full\n");
 #ifdef mxDebug
