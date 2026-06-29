@@ -147,11 +147,18 @@ void fxAbort(txMachine* the, int status)
 				}
 				else
 					aKind = 'C';
+				/* XS keeps the source line in 16 bits, so any line past 32767 — common
+				   in a large non-minified esbuild bundle (this contract bundle is ~43886
+				   lines) — reads back as a negative txInteger. Unwrap to the real 1-based
+				   line so each frame maps to its defining source line, not a wrapped
+				   negative. Minified bundles stay small and are unaffected. */
+				txInteger aLine = anEnv->value.environment.line;
+				if (aLine < 0) aLine += 65536;
 				fxBufferFrameName(the, aName, sizeof(aName), aFrame, "");
 				fprintf(stderr, "#%ld\t%ld\t%c\t%s @ %s:%ld\n", (long)aDepth, (long)aSpan, aKind,
 					aName[0] ? aName : "(anonymous)",
 					aPath ? aPath : "(no-source)",
-					(long)anEnv->value.environment.line);
+					(long)aLine);
 			}
 			aDepth++;
 			aFrame = aFrame->next;
@@ -200,13 +207,16 @@ void fxAbort(txMachine* the, int status)
 							else oi++;
 						}
 						fxBufferFrameName(the, aName, sizeof(aName), aF, "");
+						/* Same 16-bit source-line unwrap as the per-frame walk above. */
+						txInteger aWideLine = anEnv->value.environment.line;
+						if (aWideLine < 0) aWideLine += 65536;
 						/* Name the wide frame so the slot composition is attributable to a
 						   responsible call/source, not just a depth index. */
 						fprintf(stderr, "frame#%ld span=%ld: CLOSURE=%ld REFERENCE=%ld INT/NUM=%ld UNDEF=%ld other=%ld <- %s @ %s:%ld\n",
 							(long)aD, (long)aSpan, (long)ci, (long)ri, (long)ii, (long)ui, (long)oi,
 							aName[0] ? aName : "(anonymous)",
 							aPath ? aPath : "(no-source)",
-							(long)anEnv->value.environment.line);
+							(long)aWideLine);
 					}
 					aD++; aF = aF->next;
 				}
