@@ -1,6 +1,7 @@
 #include "xsAll.h"
 #include "xsScript.h"
 #include "xsSnapshot.h"
+#include <execinfo.h> /* GARDEN INSTRUMENTATION (issue #9): native C backtrace at overflow */
 
 #ifndef mxReserveChunkSize
 	#define mxReserveChunkSize 1024 * 1024 * 1024
@@ -105,7 +106,142 @@ static txScript* fxLoadScript(txMachine* the, txString path, txUnsigned flags);
 void fxAbort(txMachine* the, int status)
 {
 	switch (status) {
-	case XS_STACK_OVERFLOW_EXIT:
+	case XS_STACK_OVERFLOW_EXIT: {
+		/* GARDEN INSTRUMENTATION (issue #9): dump the live XS frame chain at the
+		   point the stack meter trips, before the uncatchable host exit. Uses the
+		   same allocation-free environment-ID walk as fxDebugThrow, and writes to
+		   stderr directly because fxReport's console path is compiled out
+		   (mxNoConsole). Innermost frame first. */
+		txSlot* aFrame = the->frame;
+		txInteger aDepth = 0;
+		txInteger aTotalSlots = (txInteger)(the->stackTop - the->stackBottom);
+		txInteger aUsedSlots = (txInteger)(the->stackTop - the->stack);
+		fprintf(stderr, "=== XS STACK OVERFLOW TRACE (innermost first) ===\n");
+		fprintf(stderr, "value stack: %ld of %ld slots used (%ld free)\n",
+			(long)aUsedSlots, (long)aTotalSlots, (long)(aTotalSlots - aUsedSlots));
+		/* Each row interleaves the JavaScript layer with the C layer for one frame:
+		     kind   J = JS bytecode function (runs inside fxRunID), C = host/native
+		            function (its name IS a C symbol, resolved via dladdr) — the C
+		            rows are where the JS stack actually crosses into native code;
+		     jsname the qualified JS function name (home.method / Ctor.prototype.m /
+		            (anonymous-N)), produced by the same fxBufferFrameName the engine
+		            uses for Error.stack, so it corroborates directly with sources;
+		     source the defining module path : current line for that frame. */
+		fprintf(stderr, "depth\tslots\tkind\tjsname @ source:line\n");
+		while (aFrame) {
+			if (aDepth < 600) {
+				txSlot* anEnv = mxFrameToEnvironment(aFrame);
+				char* aPath = (anEnv->ID != XS_NO_ID) ? fxGetKeyName(the, anEnv->ID) : (char*)0;
+				/* slots this frame occupies = span from this frame down to its caller */
+				txInteger aSpan = aFrame->next ? (txInteger)(aFrame->next - aFrame) : (txInteger)(the->stackTop - aFrame);
+				/* Qualified JS function name, exactly as the engine renders it for a
+				   stack trace. For a host (C builtin) frame fxBufferFrameName resolves
+				   the callback through dladdr, so jsname becomes the native C symbol —
+				   this is the literal interleave point between the JS and C stacks. */
+				char aName[256]; aName[0] = 0;
+				char aKind = '?';
+				txSlot* aFn = aFrame + 3; /* mxFunction relative to this frame */
+				if (aFn->kind == XS_REFERENCE_KIND && mxIsFunction(aFn->value.reference)) {
+					txSlot* aCode = mxFunctionInstanceCode(aFn->value.reference);
+					aKind = ((aCode->kind == XS_CODE_KIND) || (aCode->kind == XS_CODE_X_KIND)) ? 'J' : 'C';
+				}
+				else
+					aKind = 'C';
+				/* XS keeps the source line in 16 bits, so any line past 32767 — common
+				   in a large non-minified esbuild bundle (this contract bundle is ~43886
+				   lines) — reads back as a negative txInteger. Unwrap to the real 1-based
+				   line so each frame maps to its defining source line, not a wrapped
+				   negative. Minified bundles stay small and are unaffected. */
+				txInteger aLine = anEnv->value.environment.line;
+				if (aLine < 0) aLine += 65536;
+				fxBufferFrameName(the, aName, sizeof(aName), aFrame, "");
+				fprintf(stderr, "#%ld\t%ld\t%c\t%s @ %s:%ld\n", (long)aDepth, (long)aSpan, aKind,
+					aName[0] ? aName : "(anonymous)",
+					aPath ? aPath : "(no-source)",
+					(long)aLine);
+			}
+			aDepth++;
+			aFrame = aFrame->next;
+		}
+		fprintf(stderr, "=== XS STACK OVERFLOW: total %ld frames ===\n", (long)aDepth);
+		fflush(stderr);
+		{
+			/* Value-stack kind histogram: are the live slots integers/chars
+			   (a spread/apply over a byte/number array) or object references? */
+			txSlot* aSlot;
+			txInteger aBuckets[64];
+			txInteger anI;
+			for (anI = 0; anI < 64; anI++) aBuckets[anI] = 0;
+			for (aSlot = the->stack; aSlot < the->stackTop; aSlot++)
+				aBuckets[((txInteger)aSlot->kind) & 63]++;
+			fprintf(stderr, "=== VALUE-STACK KIND HISTOGRAM (live slots) ===\n");
+			fprintf(stderr, "INTEGER=%ld NUMBER=%ld STRING=%ld STRING_X=%ld REFERENCE=%ld CLOSURE=%ld KEY=%ld UNDEFINED=%ld NULL=%ld BOOLEAN=%ld SYMBOL=%ld\n",
+				(long)aBuckets[XS_INTEGER_KIND & 63], (long)aBuckets[XS_NUMBER_KIND & 63],
+				(long)aBuckets[XS_STRING_KIND & 63], (long)aBuckets[XS_STRING_X_KIND & 63],
+				(long)aBuckets[XS_REFERENCE_KIND & 63], (long)aBuckets[XS_CLOSURE_KIND & 63],
+				(long)aBuckets[XS_KEY_KIND & 63], (long)aBuckets[XS_UNDEFINED_KIND & 63],
+				(long)aBuckets[XS_NULL_KIND & 63], (long)aBuckets[XS_BOOLEAN_KIND & 63],
+				(long)aBuckets[XS_SYMBOL_KIND & 63]);
+			fprintf(stderr, "all-kind buckets (kind=count):");
+			for (anI = 0; anI < 64; anI++) if (aBuckets[anI]) fprintf(stderr, " %ld=%ld", (long)anI, (long)aBuckets[anI]);
+			fprintf(stderr, "\n");
+			/* Per-wide-frame breakdown: which kinds fill the widest frames. */
+			{
+				txSlot* aF = the->frame;
+				txInteger aD = 0;
+				while (aF) {
+					txSlot* aLo = aF;
+					txSlot* aHi = aF->next ? aF->next : the->stackTop;
+					txInteger aSpan = (txInteger)(aHi - aLo);
+					if (aSpan > 200) {
+						txInteger ci = 0, ri = 0, ii = 0, ui = 0, oi = 0;
+						txSlot* s;
+						char aName[256]; aName[0] = 0;
+						txSlot* anEnv = mxFrameToEnvironment(aF);
+						char* aPath = (anEnv->ID != XS_NO_ID) ? fxGetKeyName(the, anEnv->ID) : (char*)0;
+						for (s = aLo; s < aHi; s++) {
+							if (s->kind == XS_CLOSURE_KIND) ci++;
+							else if (s->kind == XS_REFERENCE_KIND) ri++;
+							else if (s->kind == XS_INTEGER_KIND || s->kind == XS_NUMBER_KIND) ii++;
+							else if (s->kind == XS_UNDEFINED_KIND) ui++;
+							else oi++;
+						}
+						fxBufferFrameName(the, aName, sizeof(aName), aF, "");
+						/* Same 16-bit source-line unwrap as the per-frame walk above. */
+						txInteger aWideLine = anEnv->value.environment.line;
+						if (aWideLine < 0) aWideLine += 65536;
+						/* Name the wide frame so the slot composition is attributable to a
+						   responsible call/source, not just a depth index. */
+						fprintf(stderr, "frame#%ld span=%ld: CLOSURE=%ld REFERENCE=%ld INT/NUM=%ld UNDEF=%ld other=%ld <- %s @ %s:%ld\n",
+							(long)aD, (long)aSpan, (long)ci, (long)ri, (long)ii, (long)ui, (long)oi,
+							aName[0] ? aName : "(anonymous)",
+							aPath ? aPath : "(no-source)",
+							(long)aWideLine);
+					}
+					aD++; aF = aF->next;
+				}
+			}
+			fprintf(stderr, "=== END KIND HISTOGRAM ===\n");
+			fflush(stderr);
+		}
+		{
+			/* Native C backtrace: the deep recursion here is native (only a few XS
+			   frames), so the repeating symbol below names the recursive C routine.
+			   backtrace_symbols_fd does not malloc, so it is safe near stack exhaustion;
+			   -rdynamic (LINK_OPTIONS) makes the symbol names resolvable. */
+			static void* aCallStack[1024];
+			int aCount = backtrace(aCallStack, 1024);
+			/* XS is a bytecode interpreter: every JS frame above executes inside one
+			   fxRunID activation, so this native stack is shallow and does NOT contain
+			   one C frame per JS frame. The two stacks meet where the JS trace shows a
+			   kind=C frame (a host builtin) — read that jsname (a C symbol) against the
+			   matching symbol below to follow a call from JS into native code. */
+			fprintf(stderr, "=== NATIVE C BACKTRACE (%d frames, innermost first; meets the JS stack at kind=C frames) ===\n", aCount);
+			fflush(stderr);
+			backtrace_symbols_fd(aCallStack, aCount, 2);
+			fprintf(stderr, "=== END NATIVE C BACKTRACE ===\n");
+			fflush(stderr);
+		}
 		fxReport(the, "stack overflow\n");
 #ifdef mxDebug
 		fxDebugger(the, (char *)__FILE__, __LINE__);
@@ -113,6 +249,7 @@ void fxAbort(txMachine* the, int status)
 		the->abortStatus = status;
 		fxExitToHost(the);
 		break;
+	}
 	case XS_NOT_ENOUGH_MEMORY_EXIT:
 		fxReport(the, "memory full\n");
 #ifdef mxDebug
